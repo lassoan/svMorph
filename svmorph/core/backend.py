@@ -3,8 +3,16 @@
 ``jax``
     The reference implementation in :mod:`svmorph.core.deformation`: the stent
     SDF as JIT-compiled JAX kernels, the contact search with SciPy's k-d tree.
-    Always available, and what every other workflow (aneurysm, stenosis) uses
-    regardless of the choice made here.
+    What every other workflow (aneurysm, stenosis) uses regardless of the
+    choice made here.
+``numpy``
+    The same reference implementation with NumPy in the place of JAX: the
+    kernels are written against :mod:`svmorph.numerics`, which is either
+    of the two.  Nothing is compiled, so it is the slowest of the three, and
+    the only one that runs where JAX cannot be installed - in a browser
+    (Pyodide), for one, where there is no ``jaxlib``.  It is also what the
+    other two are compared against.  Naming ``jax`` or ``numpy`` changes the
+    array library for all of svMorph, the other workflows included.
 ``warp``
     The same deployment step as `NVIDIA Warp <https://github.com/NVIDIA/warp>`_
     kernels (:mod:`svmorph.core.sdf_warp`), which run on a CUDA GPU.  Optional:
@@ -16,11 +24,12 @@ calls) or, where that was not called, from the ``SVMORPH_BACKEND`` environment
 variable; with neither it is ``"auto"``:
 
 * ``"auto"`` uses Warp when a supported ``warp-lang`` is installed, Warp finds
-  a CUDA device *and* the kernels load on it, and JAX in every other case.
-  Whatever goes wrong with Warp on the way, it settles for JAX and says so.
-* ``"jax"`` and ``"warp"`` are taken at their word.  Asking for Warp where it
-  cannot be used raises instead of computing with JAX: a named backend is the
-  backend that runs.  Without a CUDA device Warp runs its kernels on a single
+  a CUDA device *and* the kernels load on it, and the reference implementation
+  in every other case - on JAX, or on NumPy where JAX is not installed.
+  Whatever goes wrong with Warp on the way, it settles for that and says so.
+* ``"jax"``, ``"numpy"`` and ``"warp"`` are taken at their word.  Asking for
+  Warp or JAX where it cannot be used raises instead of computing with
+  another: a named backend is the backend that runs.  Without a CUDA device Warp runs its kernels on a single
   CPU core, which works but is not the speed-up a GPU gives.
 
 The request is resolved the first time a deployment step asks for it, not when
@@ -36,12 +45,16 @@ import os
 import re
 import sys
 
+from svmorph import numerics
 from svmorph.logging import get_logger
 
 logger = get_logger(__name__)
 
 #: The backends that can be named, besides ``"auto"``.
-BACKENDS = ("jax", "warp")
+BACKENDS = ("jax", "warp", "numpy")
+
+# What a log line calls each backend
+_DISPLAY_NAMES = {"jax": "JAX", "numpy": "NumPy", "warp": "Warp"}
 
 #: Environment variable that names the backend when :func:`set_backend` was not called.
 ENVIRONMENT_VARIABLE = "SVMORPH_BACKEND"
@@ -66,26 +79,48 @@ def _validated(name: str, source: str) -> str:
     return canonical
 
 
+def array_backend() -> str:
+    """Return the reference implementation by the library it runs on now: ``"jax"`` or ``"numpy"``.
+
+    That is the array library in use (:mod:`svmorph.numerics`), whatever
+    computes the stent deployment step: under ``"warp"`` it is what the rest
+    of svMorph computes with.
+    """
+    return numerics.in_use()
+
+
 def available_backends() -> tuple[str, ...]:
     """Return the backends whose library is installed.
 
-    Nothing is imported to find out, so a Warp installation that fails to
-    load is still listed; :func:`set_backend` is what reports that.
+    Nothing is imported to find out, so a JAX or Warp installation that fails
+    to load is still listed; :func:`set_backend` is what reports that.
 
     Returns
     -------
     tuple[str, ...]
-        ``("jax",)`` or ``("jax", "warp")``.
+        Those of :data:`BACKENDS` that can be named here.  ``"numpy"`` always
+        is; ``"jax"`` is unless JAX is not installed.
     """
     try:
         warp_installed = importlib.util.find_spec("warp") is not None
     except (ImportError, ValueError):  # a half-removed module: None in sys.modules
         warp_installed = False
-    return BACKENDS if warp_installed else ("jax",)
+    installed = numerics.available() + (("warp",) if warp_installed else ())
+    return tuple(name for name in BACKENDS if name in installed)
+
+
+def _use_array_library(name: str) -> str:
+    """Have all of svMorph compute with the array library *name* (``"jax"`` or ``"numpy"``), and return it."""
+    try:
+        return numerics.use(name)
+    except ImportError as error:
+        raise ImportError(
+            f"The svMorph 'jax' backend needs JAX, which could not be imported ({error}). "
+            "The 'numpy' backend computes the same without it.") from error
 
 
 def requested_backend() -> str:
-    """Return the backend that was asked for: ``"auto"``, ``"jax"`` or ``"warp"``.
+    """Return the backend that was asked for: ``"auto"``, ``"jax"``, ``"numpy"`` or ``"warp"``.
 
     This is the request, not its outcome; :func:`get_backend` says what
     ``"auto"`` turned into.
@@ -103,7 +138,7 @@ def set_backend(name: str | None = "auto", *, device: str | None = None) -> None
 
     Parameters
     ----------
-    name : {"auto", "jax", "warp"} or None
+    name : {"auto", "jax", "numpy", "warp"} or None
         The backend to use.  ``None`` withdraws an earlier call, so that the
         ``SVMORPH_BACKEND`` environment variable (or ``"auto"``) decides again.
     device : str or None
@@ -118,8 +153,9 @@ def set_backend(name: str | None = "auto", *, device: str | None = None) -> None
         Warp has no such device.
     ImportError
         If ``"warp"`` is asked for and Warp cannot be imported or initialised,
-        or is older than :data:`MINIMUM_WARP_VERSION`.  The backend in use is
-        then left as it was.
+        or is older than :data:`MINIMUM_WARP_VERSION`; or if ``"jax"`` is
+        asked for and JAX cannot be imported.  The backend in use is then
+        left as it was.
     """
     global _requested, _requested_device, _resolved
 
@@ -136,6 +172,10 @@ def set_backend(name: str | None = "auto", *, device: str | None = None) -> None
             # Resolved here and not at the first step, so that a missing Warp or a device that
             # does not exist is reported where it was asked for
             resolved = ("warp", _warp_device_alias(device))
+        elif canonical != "auto":
+            # Switched here for the same reason, and because the array library is all of
+            # svMorph's: the other workflows compute with it without asking this module
+            resolved = (_use_array_library(canonical), None)
 
     _requested, _requested_device, _resolved = canonical, device, resolved
     if resolved is not None:
@@ -143,7 +183,7 @@ def set_backend(name: str | None = "auto", *, device: str | None = None) -> None
 
 
 def get_backend() -> str:
-    """Return the backend that computes stent deployment steps: ``"jax"`` or ``"warp"``.
+    """Return the backend that computes stent deployment steps: ``"jax"``, ``"numpy"`` or ``"warp"``.
 
     Resolves an ``"auto"`` request on the first call, which under ``"auto"``
     imports Warp where it is installed.
@@ -152,7 +192,7 @@ def get_backend() -> str:
 
 
 def warp_device() -> str | None:
-    """Return the alias of the Warp device in use, or ``None`` under the JAX backend."""
+    """Return the alias of the Warp device in use, or ``None`` under the JAX and NumPy backends."""
     return _resolve()[1]
 
 
@@ -181,9 +221,10 @@ def add_backend_argument(parser) -> None:
     """Add the ``--backend`` option to a command-line *parser* (an ``argparse.ArgumentParser``)."""
     parser.add_argument(
         "--backend", choices=("auto",) + BACKENDS, default=None,
-        help="What computes stent deployment steps: 'jax' (CPU, the reference), 'warp' (NVIDIA Warp "
+        help="What computes stent deployment steps: 'jax' (CPU, the reference), 'numpy' (the reference "
+             "on NumPy, with nothing compiled; needs no JAX), 'warp' (NVIDIA Warp "
              "kernels on a CUDA GPU; needs the svmorph[warp] extra) or 'auto' (Warp if it is "
-             f"installed and finds a CUDA GPU, else JAX). Default: ${ENVIRONMENT_VARIABLE} if set, "
+             f"installed and finds a CUDA GPU, else the reference). Default: ${ENVIRONMENT_VARIABLE} if set, "
              "else auto",
     )
 
@@ -248,18 +289,18 @@ def _auto_warp_device() -> str | None:
 
     Never raises: ``"auto"`` is the default, so nothing about a Warp
     installation - too old, broken, unable to build the kernels - may turn a
-    deployment that works on JAX into one that fails.
+    deployment that works on the reference implementation into one that fails.
     """
     if "warp" not in available_backends():
         return None
     try:
         device = _warp_device_alias(None)
         if not device.startswith("cuda"):
-            logger.debug("Warp is installed but found no CUDA device; computing with JAX")
+            logger.debug(f"Warp is installed but found no CUDA device; computing with {_DISPLAY_NAMES[numerics.preferred()]}")
             return None
         _load_warp_kernels(device)
     except Exception as error:
-        logger.warning(f"Warp is installed but cannot be used ({error}); computing with JAX")
+        logger.warning(f"Warp is installed but cannot be used ({error}); computing with {_DISPLAY_NAMES[numerics.preferred()]}")
         return None
     return device
 
@@ -267,8 +308,8 @@ def _auto_warp_device() -> str | None:
 def _report(resolved: tuple[str, str | None]) -> None:
     """Log the backend a request resolved to."""
     name, device = resolved
-    if name == "jax":
-        logger.info("Stent deployment backend: JAX")
+    if name != "warp":
+        logger.info(f"Stent deployment backend: {_DISPLAY_NAMES[name]}")
         return
     import warp as wp
     logger.info(f"Stent deployment backend: Warp on {device} ({wp.get_device(device).name})")
@@ -286,11 +327,11 @@ def _resolve() -> tuple[str, str | None]:
         requested = requested_backend()
         if requested == "warp":  # named in the environment; set_backend() resolves its own
             resolved = ("warp", _warp_device_alias(_requested_device))
-        elif requested == "jax":
-            resolved = ("jax", None)
+        elif requested != "auto":  # an array library named in the environment; set_backend() switched to its own
+            resolved = (_use_array_library(requested), None)
         else:
             device = _auto_warp_device()
-            resolved = ("jax", None) if device is None else ("warp", device)
+            resolved = (_use_array_library(numerics.preferred()), None) if device is None else ("warp", device)
         _resolved = resolved
         _report(resolved)
     return _resolved

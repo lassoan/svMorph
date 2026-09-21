@@ -4,8 +4,9 @@ Implements regularized Kelvinlet force responses, smooth-minimum SDF
 evaluation against capsule stent geometries, and top-level routines that
 assemble per-vertex displacement fields for aneurysm inflation, stenosis
 creation, and SDF-contact stent deployment.  All of the heavy computation is
-written against svmorph.numerics, which is JAX, for vectorization and
-JIT compilation; every array operation here is batched over the mesh points.
+written against svmorph.numerics, which is JAX where it is installed and
+NumPy where it is not; every array operation here is batched over the
+mesh points, so both do the work in compiled code.
 
 This module is the reference implementation.  The stent deployment step can
 also be computed by NVIDIA Warp kernels on a GPU (:mod:`svmorph.core.sdf_warp`),
@@ -168,8 +169,8 @@ def compute_min_dist_and_direction(d: sn.Array, direction: sn.Array) -> tuple[sn
 
     The reduction runs over the segment axis - segments number in the tens, while the points
     number in the hundreds of thousands - so every step of it works on all of the points at once.
-    A fold over the segments of one point, vmapped over the points, does the same arithmetic; this
-    one asks nothing of the array library beyond a scan.
+    That is what lets NumPy compute it, which has no vmap: a loop over the segments costs nothing,
+    where one over the points would be ruinous.
 
     Parameters
     ----------

@@ -9,7 +9,7 @@ from svmorph.core import deformation, mesh_data
 from svmorph.core.geometry import flared_stent_radius_profile
 from svmorph.core.stent_deployment import StentDeployment
 from svmorph.core.units import set_unit_scale
-from tests.helpers import copy_data, make_stent_axis, make_tube, with_jax_reference
+from tests.helpers import copy_data, make_stent_axis, make_tube, REFERENCE_BACKEND, with_jax_reference
 
 TARGET_RADIUS, SMOOTHING_K = 0.8, 0.01
 
@@ -62,7 +62,7 @@ def test_session_is_the_compute_then_apply_loop():
 
 def test_session_reports_the_backend_and_the_step_size():
     session = StentDeployment(make_tube(), target_stent_radius=TARGET_RADIUS)
-    assert session.backend == "jax"
+    assert session.backend == REFERENCE_BACKEND
     assert session.step_size() == pytest.approx(0.01)
     assert session.step_size(s=-0.5) == pytest.approx(0.005)
     assert session.step(make_stent_axis(), 0.3) == pytest.approx(0.01)

@@ -11,6 +11,7 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy  # noqa: E402
 
 from svmorph.core import backend  # noqa: E402
 from svmorph.scripts import common, deploy_stent, deploy_stent_straighten  # noqa: E402
+from tests.helpers import REFERENCE_BACKEND  # noqa: E402
 
 _REQUIRED = ["--mesh", "surface.vtp", "--cline", "centerline.vtp", "--start", "0"]
 
@@ -38,15 +39,15 @@ def test_invalid_stent_shape_arguments_are_rejected(extra_args):
 def test_backend_flag_is_optional_and_restricted(script):
     parser = script.build_parser()
     assert parser.parse_args(_REQUIRED).backend is None  # the environment variable or "auto" decides
-    assert parser.parse_args(_REQUIRED + ["--backend", "jax"]).backend == "jax"
+    assert parser.parse_args(_REQUIRED + ["--backend", REFERENCE_BACKEND]).backend == REFERENCE_BACKEND
     with pytest.raises(SystemExit):
         parser.parse_args(_REQUIRED + ["--backend", "torch"])
 
 
 def test_backend_flag_selects_the_backend():
     backend.set_backend(None)
-    common.setup_logging(deploy_stent.build_parser().parse_args(_REQUIRED + ["--backend", "jax"]))
-    assert backend.requested_backend() == "jax"
+    common.setup_logging(deploy_stent.build_parser().parse_args(_REQUIRED + ["--backend", REFERENCE_BACKEND]))
+    assert backend.requested_backend() == REFERENCE_BACKEND
 
 
 def test_no_backend_flag_leaves_the_choice_alone(monkeypatch):
@@ -153,7 +154,7 @@ def _radial_distance(points: np.ndarray) -> np.ndarray:
 ], ids=["uniform", "flared", "straightening"])
 def test_deployment_expands_the_vessel_to_the_stent_radius(vessel, script, extra_args):
     original = _read_points(vessel / "surface.vtp")
-    surface, centerline = _deploy(script, vessel, "deployed", "--backend", "jax", *extra_args)
+    surface, centerline = _deploy(script, vessel, "deployed", "--backend", REFERENCE_BACKEND, *extra_args)
 
     assert surface.shape == original.shape
     assert centerline.shape == _read_points(vessel / "centerline.vtp").shape
@@ -173,7 +174,7 @@ def test_deployment_expands_the_vessel_to_the_stent_radius(vessel, script, extra
 ], ids=["uniform", "flared", "straightening"])
 def test_warp_deployment_matches_the_jax_deployment(vessel, script, extra_args):
     pytest.importorskip("warp", reason="the Warp backend needs warp-lang (pip install 'svmorph[warp]')")
-    expected_surface, expected_centerline = _deploy(script, vessel, "jax", "--backend", "jax", *extra_args)
+    expected_surface, expected_centerline = _deploy(script, vessel, REFERENCE_BACKEND, "--backend", REFERENCE_BACKEND, *extra_args)
     surface, centerline = _deploy(script, vessel, "warp", "--backend", "warp", *extra_args)
     assert np.abs(_radial_distance(expected_surface) - VESSEL_RADIUS).max() > 0.1
     np.testing.assert_allclose(surface, expected_surface, atol=1e-4)
@@ -185,10 +186,10 @@ def test_snapshots_are_written_from_up_to_date_points(vessel):
     # deployed so far, not of the host arrays as they were when the deployment began
     pytest.importorskip("warp", reason="the Warp backend needs warp-lang (pip install 'svmorph[warp]')")
     original = _read_points(vessel / "surface.vtp")
-    _deploy(deploy_stent, vessel, "jax", "--backend", "jax", "--save-step", "0.1")
+    _deploy(deploy_stent, vessel, REFERENCE_BACKEND, "--backend", REFERENCE_BACKEND, "--save-step", "0.1")
     _deploy(deploy_stent, vessel, "warp", "--backend", "warp", "--save-step", "0.1")
 
-    jax_snapshots = sorted((vessel / "jax_surface_intermediates").glob("jax_surface_*.vtp"))
+    jax_snapshots = sorted((vessel / f"{REFERENCE_BACKEND}_surface_intermediates").glob(f"{REFERENCE_BACKEND}_surface_*.vtp"))
     warp_snapshots = sorted((vessel / "warp_surface_intermediates").glob("warp_surface_*.vtp"))
     assert len(jax_snapshots) == len(warp_snapshots) == 3
     for jax_snapshot, warp_snapshot in zip(jax_snapshots, warp_snapshots):

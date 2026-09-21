@@ -7,8 +7,12 @@ import sys
 # JAX before Qt.  PyQt6's Windows wheels bundle an older Microsoft C++ runtime (msvcp140.dll)
 # than recent jaxlib builds need, and whichever of the two is imported first decides which copy
 # the process loads: with Qt's loaded first, "import jax" fails with "DLL load failed while
-# importing _jax".  Harmless elsewhere - JAX is imported a few lines down in any case.
-import jax  # noqa: F401
+# importing _jax".  Harmless elsewhere - JAX is imported a few lines down in any case, where it
+# is installed; svMorph computes with NumPy where it is not (svmorph/numerics.py).
+try:
+    import jax  # noqa: F401
+except ImportError:
+    pass
 
 from PyQt6.QtWidgets import QApplication
 

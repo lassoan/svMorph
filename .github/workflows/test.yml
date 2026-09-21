@@ -44,6 +44,14 @@ jobs:
         run: |
           pytest tests/ -v --cov=svmorph --cov-report=term-missing --cov-report=xml
 
+      # The same suite with NumPy in the place of JAX, which is what runs where JAX cannot be
+      # installed (a browser): the variable keeps JAX from being imported at all.
+      - name: Run tests on NumPy
+        env:
+          SVMORPH_BACKEND: numpy
+        run: |
+          pytest tests/ -v
+
       - name: Upload coverage report
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4

@@ -29,6 +29,12 @@ def make_stent_axis(start: float = 1.0, end: float = 3.0, number_of_vertices: in
     return np.column_stack([wobble * np.sin(3.0 * z), np.zeros_like(z), z])
 
 
+#: The reference implementation by the library this process started with: ``"jax"``, or ``"numpy"``
+#: when the suite is run with ``SVMORPH_BACKEND=numpy`` (or where JAX is not installed).  The tests
+#: name it through this, so that the same suite holds NumPy to what it holds JAX to.
+REFERENCE_BACKEND = backend.array_backend()
+
+
 def copy_data(data: dict) -> dict:
     """A copy of simulation *data* whose point arrays can be displaced independently."""
     return {"points": {name: points.copy() for name, points in data["points"].items()},
@@ -36,9 +42,10 @@ def copy_data(data: dict) -> dict:
 
 
 def with_jax_reference(function, *args, **kwargs):
-    """Call *function* under the JAX reference backend, then put the backend in use back."""
+    """Call *function* under the reference backend (JAX, or NumPy when the suite is run with it),
+    then put the backend in use back."""
     name, device = backend.get_backend(), backend.warp_device()
-    backend.set_backend("jax")
+    backend.set_backend(REFERENCE_BACKEND)
     try:
         return function(*args, **kwargs)
     finally:

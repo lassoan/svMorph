@@ -21,7 +21,9 @@ virtual stenting method that mimics stent-wall interaction during deployment, an
 **regularized Kelvinlet** displacement kernels (de Goes & James, 2017, Pham et al., 2024)
 for virtual aneurysm and synthetic stenosis modeling.
 All heavy numerics are JIT-compiled with [JAX](https://github.com/jax-ml/jax) for
-real-time feedback on commodity hardware.  SDFStent deployment can additionally run on
+real-time feedback on commodity hardware, and fall back to plain
+[NumPy](https://numpy.org/) where JAX cannot be installed (see
+[Array library](#array-library)).  SDFStent deployment can additionally run on
 an NVIDIA GPU through [NVIDIA Warp](https://github.com/NVIDIA/warp), an optional backend
 (see [GPU acceleration](#gpu-acceleration-nvidia-warp)).
 
@@ -61,7 +63,7 @@ the flared stent, which is available through the CLI and the Python API only.
 | NumPy | 1.24+ | |
 | SciPy | 1.10+ | KD-tree for influence-zone queries |
 | VTK | 9.3 | VTP mesh I/O and rendering |
-| JAX (CPU) | 0.4.30 | JIT compilation of deformation kernels |
+| JAX (CPU) | 0.4.30 | JIT compilation of the deformation kernels; not installed on Emscripten (WebAssembly), where NumPy is used |
 | PyQt6 | 6.7 | GUI only — not required for headless scripts |
 | NVIDIA Warp | 1.5+ | Optional — runs SDFStent deployment on an NVIDIA GPU; see [GPU acceleration](#gpu-acceleration-nvidia-warp) |
 
@@ -398,7 +400,7 @@ python -m svmorph.scripts.create_stenosis \
 | `--units` | `cm` (default) or `mm` |
 | `--verbose` | TIMING-level log output |
 | `--debug` | DEBUG-level log output |
-| `--backend` | Stent scripts only: `auto` (default), `jax` or `warp` — see [GPU acceleration](#gpu-acceleration-nvidia-warp) |
+| `--backend` | Stent scripts only: `auto` (default), `jax`, `numpy` or `warp` — see [GPU acceleration](#gpu-acceleration-nvidia-warp) and [Array library](#array-library) |
 
 When `--save-step` is provided, intermediate results are written to a
 `{out_mesh_stem}_intermediates/` directory as milestone VTP files.
@@ -498,8 +500,9 @@ python -c "import warp as wp; wp.init(); print(wp.is_cuda_available(), wp.get_de
 
 | Backend | What computes a stent deployment step |
 |---|---|
-| `auto` (default) | Warp if `warp-lang` 1.5 or newer is installed, Warp finds a CUDA GPU **and** the kernels load on it; otherwise JAX. If anything about Warp goes wrong on the way, it computes with JAX and logs a warning. |
+| `auto` (default) | Warp if `warp-lang` 1.5 or newer is installed, Warp finds a CUDA GPU **and** the kernels load on it; otherwise JAX (NumPy where JAX is not installed). If anything about Warp goes wrong on the way, it computes with that and logs a warning. |
 | `jax` | JAX on the CPU, always. |
+| `numpy` | The same reference implementation on NumPy, with nothing compiled: the slowest, and the one that runs where JAX cannot be installed (see [Array library](#array-library)). `auto` computes with it only there. |
 | `warp` | Warp. Stops with an error if Warp cannot be used, rather than computing with JAX. Without a CUDA GPU the kernels run on a single CPU core, which works but is not the speed-up a GPU gives. |
 
 The backend can be named on the command line, from Python, or in the environment.  The
@@ -689,7 +692,32 @@ svmorph/
 └── logging.py             # Structured logging with custom TIMING level
 ```
 
-The `core/` subpackage is **dependency-light** (JAX, NumPy and SciPy; NVIDIA Warp only if
+### Array library
+
+The kernels are written against `svmorph.numerics`, which is JAX or NumPy. svMorph never
+differentiates anything — the gradients in the SDF kernels are written out by hand — so JAX is
+used here as a NumPy that compiles and vectorizes, and the package computes the same results
+without it, to about single-precision agreement (JAX computes in float32 by default, NumPy in
+float64).
+
+That matters wherever JAX cannot go: `jaxlib` is XLA, built for a handful of platforms, and
+there is no WebAssembly build of it, so `import jax` fails in a browser — which is where
+[3D Slicer runs as SlicerWeb](https://github.com/Slicer/Slicer) through Pyodide — while NumPy
+and SciPy are there. JAX is therefore not installed on Emscripten, and svMorph computes with
+NumPy wherever JAX is missing.
+
+To [`svmorph.core.backend`](#gpu-acceleration-nvidia-warp) the two are its `jax` and `numpy`
+backends, chosen like `warp`: with `set_backend("numpy")`, `--backend numpy` or
+`SVMORPH_BACKEND=numpy`, which computes with NumPy even where JAX is installed (and, set in the
+environment, without importing JAX at all). `auto` never chooses NumPy where JAX is installed.
+The whole test suite runs on either, which is how the two are compared against each other:
+
+```bash
+pytest tests                          # JAX, if it is installed
+SVMORPH_BACKEND=numpy pytest tests    # NumPy
+```
+
+The `core/` subpackage is **dependency-light** (NumPy and SciPy, with JAX if it is there; NVIDIA Warp only if
 installed and selected) and carries no VTK or Qt dependency, making it straightforward for downstream tools — such as
 [3D Slicer](https://www.slicer.org/) extensions or [ParaView](https://www.paraview.org/)
 plugins — to import and build upon the deformation engine independently:
@@ -703,7 +731,7 @@ from svmorph.core import (
     stent_radius_profile,          # per-vertex stent radii from control points
     flared_stent_radius_profile,   # per-vertex stent radii for flared ends
     StentDeployment,               # stent step loop; keeps the mesh on the GPU under Warp
-    set_backend,                   # "auto", "jax" or "warp" for stent deployment
+    set_backend,                   # "auto", "jax", "numpy" or "warp" for stent deployment
 )
 ```
 

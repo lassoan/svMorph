@@ -5,16 +5,20 @@ from __future__ import annotations
 import pytest
 
 from svmorph.core import backend
+from tests.helpers import REFERENCE_BACKEND
 
 
 @pytest.fixture(autouse=True)
 def _jax_backend_unless_asked_otherwise():
-    """Compute with the JAX reference unless a test asks for Warp through ``warp_device``.
+    """Compute with the reference implementation unless a test asks for Warp through ``warp_device``.
 
     Without this, ``"auto"`` would pick Warp on a machine that has it and a
     GPU, and the tests of the reference implementation would not be testing it.
+    The reference is named as this process started with it - ``jax``, or
+    ``numpy`` when the suite is run with ``SVMORPH_BACKEND=numpy`` - so that
+    the same tests hold NumPy to what they hold JAX to.
     """
-    backend.set_backend("jax")
+    backend.set_backend(REFERENCE_BACKEND)
     yield
     backend.set_backend(None)
 
