@@ -24,7 +24,7 @@ from __future__ import annotations
 import argparse
 import time
 
-import jax.numpy as jnp
+from svmorph.numerics import xp as jnp
 
 from svmorph.core import deformation, geometry, mesh_data
 from svmorph.core.stent_deployment import StentDeployment
@@ -52,12 +52,10 @@ def straighten_axis(vertices: jnp.ndarray, strength: float) -> jnp.ndarray:
     if length < 1e-6:
         return vertices
     direction = direction / length
-    for i in range(len(vertices)):
-        point = vertices[i]
-        proj_len = jnp.dot(point - start, direction)
-        closest = start + proj_len * direction
-        vertices = vertices.at[i].set(point + strength * (closest - point))
-    return vertices
+    # Every vertex moves toward its own projection on the line, so all of them at once
+    proj_len = jnp.sum((vertices - start) * direction, axis=1, keepdims=True)
+    closest = start + proj_len * direction
+    return vertices + strength * (closest - vertices)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -3,8 +3,9 @@
 Implements regularized Kelvinlet force responses, smooth-minimum SDF
 evaluation against capsule stent geometries, and top-level routines that
 assemble per-vertex displacement fields for aneurysm inflation, stenosis
-creation, and SDF-contact stent deployment.  All heavy numerics use JAX
-for automatic vectorization and JIT compilation.
+creation, and SDF-contact stent deployment.  All of the heavy computation is
+written against svmorph.numerics, which is JAX, for vectorization and
+JIT compilation; every array operation here is batched over the mesh points.
 
 This module is the reference implementation.  The stent deployment step can
 also be computed by NVIDIA Warp kernels on a GPU (:mod:`svmorph.core.sdf_warp`),
@@ -19,8 +20,8 @@ import time
 import numpy as np
 from scipy.spatial import cKDTree
 
-import jax as jx
-import jax.numpy as jnp
+import svmorph.numerics as sn
+from svmorph.numerics import xp as jnp
 
 from svmorph.core import backend
 from svmorph.core.units import L
@@ -28,17 +29,17 @@ from svmorph.logging import get_logger
 
 logger = get_logger(__name__)
 
-def compute_householder_matrices(cross_section_normals: jx.Array) -> jx.Array:
+def compute_householder_matrices(cross_section_normals: sn.Array) -> sn.Array:
     """Compute Householder reflection matrices that rotate each normal to the z-axis.
 
     Parameters
     ----------
-    cross_section_normals : jx.Array
+    cross_section_normals : sn.Array
         Unit normals for each cross-section, shape ``(N, 3)``.
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Stack of 3x3 Householder matrices, shape ``(N, 3, 3)``.
     """
     z_axis = jnp.array([0, 0, 1])
@@ -84,26 +85,26 @@ def set_force_center(data: dict, point_id: int) -> dict:
     data["nodes"]["force_center_point_id"] = point_id
     return data
 
-def mix(a: jx.Array, b: jx.Array, t: jx.Array) -> jx.Array:
+def mix(a: sn.Array, b: sn.Array, t: sn.Array) -> sn.Array:
     """Linearly interpolate between *a* and *b* by factor *t*.
 
     Parameters
     ----------
-    a, b : jx.Array
+    a, b : sn.Array
         Endpoint values.
-    t : jx.Array
+    t : sn.Array
         Interpolation factor(s); 0 gives *a*, 1 gives *b*.
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Interpolated result, same shape as the inputs.
     """
     return a + (b - a) * t
 
 def smin_and_gradient(
-    a: jx.Array, da: jx.Array, b: jx.Array, db: jx.Array, k: float | None = None,
-) -> tuple[jx.Array, jx.Array]:
+    a: sn.Array, da: sn.Array, b: sn.Array, db: sn.Array, k: float | None = None,
+) -> tuple[sn.Array, sn.Array]:
     """Smooth-minimum of two scalar fields with gradient blending.
 
     Uses polynomial smooth-min (k-smin) to approximate ``min(a, b)``
@@ -112,18 +113,18 @@ def smin_and_gradient(
 
     Parameters
     ----------
-    a, b : jx.Array
+    a, b : sn.Array
         Scalar distance fields.
-    da, db : jx.Array
+    da, db : sn.Array
         Gradients (or direction vectors) associated with *a* and *b*.
     k : float or None
         Smoothing radius.  ``None`` (default) uses ``0.01 * L()``.
 
     Returns
     -------
-    value : jx.Array
+    value : sn.Array
         Smooth minimum of *a* and *b*.
-    grad : jx.Array
+    grad : sn.Array
         Blended gradient.
     """
     if k is None:
@@ -134,53 +135,66 @@ def smin_and_gradient(
     m = h**2 * k / 4.0
     # Use jnp.where to choose between the two cases in a jittable way
     value = jnp.where(a < b, a - m, b - m)
-    grad  = jnp.where(a < b, mix(da, db, n), mix(da, db, 1.0 - n))
+    # da and db carry a trailing vector axis that a and b have not got
+    a_closer = (a < b)[..., None]
+    blend = n[..., None]
+    grad = jnp.where(a_closer, mix(da, db, blend), mix(da, db, 1.0 - blend))
     return value, grad
 
 def fold_smin(
-    carry: tuple[jx.Array, jx.Array], elem: tuple[jx.Array, jx.Array],
-) -> tuple[tuple[jx.Array, jx.Array], None]:
-    """``jax.lax.scan``-compatible fold step that accumulates smooth-min distance and direction.
+    carry: tuple[sn.Array, sn.Array], elem: tuple[sn.Array, sn.Array],
+) -> tuple[tuple[sn.Array, sn.Array], None]:
+    """Fold step that accumulates smooth-min distance and direction over one more segment.
 
     Parameters
     ----------
-    carry : tuple[jx.Array, jx.Array]
-        Running ``(min_distance, min_direction)`` accumulator.
-    elem : tuple[jx.Array, jx.Array]
-        Next ``(distance, direction)`` element.
+    carry : tuple[sn.Array, sn.Array]
+        Running ``(min_distance, min_direction)`` accumulator, shapes ``(N,)`` and ``(N, C)``.
+    elem : tuple[sn.Array, sn.Array]
+        Next segment's ``(distance, direction)``, same shapes.
 
     Returns
     -------
-    tuple[tuple[jx.Array, jx.Array], None]
-        Updated carry and a ``None`` scan placeholder.
+    tuple[tuple[sn.Array, sn.Array], None]
+        Updated carry and a scan placeholder.
     """
     cur_min_d, cur_min_dir = carry
     d, direction = elem
     new_d, new_dir = smin_and_gradient(cur_min_d, cur_min_dir, d, direction)
     return (new_d, new_dir), None
 
-def compute_min_dist_and_direction(d: jx.Array, direction: jx.Array) -> tuple[jx.Array, jx.Array]:
-    """Reduce per-segment distances and directions to a single smooth-minimum pair.
+def compute_min_dist_and_direction(d: sn.Array, direction: sn.Array) -> tuple[sn.Array, sn.Array]:
+    """Reduce per-segment distances and directions to a single smooth-minimum pair per point.
+
+    The reduction runs over the segment axis - segments number in the tens, while the points
+    number in the hundreds of thousands - so every step of it works on all of the points at once.
+    A fold over the segments of one point, vmapped over the points, does the same arithmetic; this
+    one asks nothing of the array library beyond a scan.
 
     Parameters
     ----------
-    d : jx.Array
-        Per-segment signed distances, shape ``(num_segments,)``.
-    direction : jx.Array
-        Per-segment direction vectors, shape ``(num_segments, 3)``.
+    d : sn.Array
+        Per-segment signed distances, shape ``(N, num_segments)``.
+    direction : sn.Array
+        Per-segment vectors that are blended along with the distances, shape
+        ``(N, num_segments, C)``: the direction, and for a stent with a radius profile the arc
+        position as well.
 
     Returns
     -------
-    final_d : jx.Array
-        Smooth-minimum distance (scalar).
-    final_dir : jx.Array
-        Blended direction vector, shape ``(3,)``.
+    final_d : sn.Array
+        Smooth-minimum distance per point, shape ``(N,)``.
+    final_dir : sn.Array
+        Blended vector per point, shape ``(N, C)``.
     """
-    (final_d, final_dir), _ = jx.lax.scan(fold_smin, (d[0], direction[0]), (d[1:], direction[1:]))
+    # scan wants the axis it folds over first; for the points that is the segment axis.
+    distances = jnp.moveaxis(d[:, 1:], 1, 0)
+    directions = jnp.moveaxis(direction[:, 1:, :], 1, 0)
+    (final_d, final_dir), _ = sn.scan(fold_smin, (d[:, 0], direction[:, 0, :]), (distances, directions))
     return final_d, final_dir
 
-@jx.jit
-def capsule_sdf(p: jx.Array, stent_vertices: jx.Array, r: float) -> jx.Array:
+@sn.jit
+def capsule_sdf(p: sn.Array, stent_vertices: sn.Array, r: float) -> sn.Array:
     """Evaluate the signed distance field of a capsule-chain stent.
 
     Each consecutive pair of *stent_vertices* defines a capsule segment
@@ -189,16 +203,16 @@ def capsule_sdf(p: jx.Array, stent_vertices: jx.Array, r: float) -> jx.Array:
 
     Parameters
     ----------
-    p : jx.Array
+    p : sn.Array
         Query points, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
     r : float
         Capsule radius.
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Signed distance for each query point, shape ``(N, 1)``.
     """
     ba_all = jnp.diff(stent_vertices, axis=0)
@@ -211,14 +225,14 @@ def capsule_sdf(p: jx.Array, stent_vertices: jx.Array, r: float) -> jx.Array:
     direction_all = axis_to_point_all / dist_all
     dist_all_squeezed = jnp.squeeze(dist_all, axis=-1)  # shape: (num_mesh_points, num_segments)
     dist_to_surface_all = dist_all_squeezed - r
-    final_dist_to_surface, _ = jx.vmap(compute_min_dist_and_direction)(dist_to_surface_all, direction_all)
+    final_dist_to_surface, _ = compute_min_dist_and_direction(dist_to_surface_all, direction_all)
     final_dist_to_surface = final_dist_to_surface[:, None]
     return final_dist_to_surface
 
 def kelvinlets_truncated_spherical_contraction(
-    rv: jx.Array, f_scale: float,
+    rv: sn.Array, f_scale: float,
     s: float, r_min: float, r_max: float,
-) -> jx.Array:
+) -> sn.Array:
     """Compute inward radial displacements for stenosis creation.
 
     Points within the cylindrical annulus [*r_min*, *r_max*] are displaced
@@ -227,7 +241,7 @@ def kelvinlets_truncated_spherical_contraction(
 
     Parameters
     ----------
-    rv : jx.Array
+    rv : sn.Array
         Centerline-aligned relative positions, shape ``(N, 3)``.
     f_scale : float
         Force magnitude scaling factor.
@@ -240,7 +254,7 @@ def kelvinlets_truncated_spherical_contraction(
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Per-point displacement vectors, shape ``(N, 3)``.
     """
     rx, ry, rz = rv[:, 0], rv[:, 1], rv[:, 2]
@@ -248,14 +262,15 @@ def kelvinlets_truncated_spherical_contraction(
     re_no_z = jnp.sqrt(rx**2 + ry**2)
     inner_mask = (re_no_z >= r_min).astype(int)
     outer_mask = (re <= r_max).astype(int)
-    rv = rv.at[:, 2].set(0 * rv[:, 2])
+    # rv with its axial component zeroed, built and not assigned: JAX arrays cannot be written to
+    rv = jnp.concatenate([rv[:, :2], 0 * rv[:, 2:]], axis=1)
     displacements = f_scale * (r_max - r_min) * ((re[:, None] / r_max) ** 2 - 1) ** 2 * (-s) * rv
     displacements = displacements * inner_mask[:, None] * outer_mask[:, None]
     return displacements
 
 def kelvinlets_truncated_spherical_expansion(
-    rv: jx.Array, a: float, b: float, eps: float, s: float,
-) -> jx.Array:
+    rv: sn.Array, a: float, b: float, eps: float, s: float,
+) -> sn.Array:
     """Compute outward radial displacements for aneurysm sculpting.
 
     Uses the scaling regularized Kelvinlet (F = s·I, Eq. 14 in de Goes &
@@ -264,7 +279,7 @@ def kelvinlets_truncated_spherical_expansion(
 
     Parameters
     ----------
-    rv : jx.Array
+    rv : sn.Array
         Centerline-aligned relative positions, shape ``(N, 3)``.
     a, b : float
         Kelvinlet material parameters.
@@ -275,7 +290,7 @@ def kelvinlets_truncated_spherical_expansion(
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Per-point displacement vectors, shape ``(N, 3)``.
     """
     f_scale = 0.01 * L()**3
@@ -283,16 +298,17 @@ def kelvinlets_truncated_spherical_expansion(
     re = jnp.sqrt(rx**2 + ry**2 + rz**2 + eps**2)
     re3 = re[:, None]**3
     re5 = re[:, None]**5
-    rv = rv.at[:, 2].set(0 * rv[:, 2])
+    # rv with its axial component zeroed, built and not assigned: JAX arrays cannot be written to
+    rv = jnp.concatenate([rv[:, :2], 0 * rv[:, 2:]], axis=1)
     displacements = f_scale * (2 * b - a) * (1 / re3 + 3 * eps**2 / (2 * re5)) * s * rv
 
     return displacements
 
-@jx.jit
+@sn.jit
 def smin_sdf_capsule_contact_sculpt(
-    rv: jx.Array, stent_vertices: jx.Array,
+    rv: sn.Array, stent_vertices: sn.Array,
     r_current: float,
-) -> tuple[jx.Array, jx.Array]:
+) -> tuple[sn.Array, sn.Array]:
     """Compute smooth-min SDF distances and outward directions from a capsule-chain stent.
 
     Evaluates the signed distance from each query point to the nearest
@@ -302,18 +318,18 @@ def smin_sdf_capsule_contact_sculpt(
 
     Parameters
     ----------
-    rv : jx.Array
+    rv : sn.Array
         Query points, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
     r_current : float
         Current stent deployment radius.
 
     Returns
     -------
-    final_dist_to_surface : jx.Array
+    final_dist_to_surface : sn.Array
         Signed distance to stent surface, shape ``(N, 1)``.
-    final_direction : jx.Array
+    final_direction : sn.Array
         Unit outward direction from the stent axis, shape ``(N, 3)``.
     """
     ba_all = jnp.diff(stent_vertices, axis=0)
@@ -327,11 +343,11 @@ def smin_sdf_capsule_contact_sculpt(
     dist_all_squeezed = jnp.squeeze(dist_all, axis=-1)  # shape: (num_mesh_points, num_segments)
     dist_to_surface_all = dist_all_squeezed - r_current
     # Vectorize the folding over all mesh points:
-    final_dist_to_surface, final_direction = jx.vmap(compute_min_dist_and_direction)(dist_to_surface_all, direction_all)
+    final_dist_to_surface, final_direction = compute_min_dist_and_direction(dist_to_surface_all, direction_all)
     final_dist_to_surface = final_dist_to_surface[:, None]
     return final_dist_to_surface, final_direction
 
-def _radius_profile_slopes(arc_positions: jx.Array, radii: jx.Array) -> jx.Array:
+def _radius_profile_slopes(arc_positions: sn.Array, radii: sn.Array) -> sn.Array:
     """Monotone-cubic (PCHIP) slopes of the stent radius profile at the axis vertices.
 
     Interior slopes are the weighted harmonic mean of the two adjacent
@@ -341,14 +357,14 @@ def _radius_profile_slopes(arc_positions: jx.Array, radii: jx.Array) -> jx.Array
 
     Parameters
     ----------
-    arc_positions : jx.Array
+    arc_positions : sn.Array
         Arc-length position of each stent axis vertex, shape ``(V,)``.
-    radii : jx.Array
+    radii : sn.Array
         Per-vertex stent radii, shape ``(V,)``.
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Radius slope (radius change per unit arc length) at each vertex,
         shape ``(V,)``.
     """
@@ -363,7 +379,7 @@ def _radius_profile_slopes(arc_positions: jx.Array, radii: jx.Array) -> jx.Array
         same_sign, (weight_prev + weight_next) / (weight_prev / secants_prev + weight_next / secants_next), 0.0)
     return jnp.concatenate([secants[:1], interior_slopes, secants[-1:]])
 
-def _radius_at_arc_position(arc_position: jx.Array, arc_positions: jx.Array, radii: jx.Array) -> jx.Array:
+def _radius_at_arc_position(arc_position: sn.Array, arc_positions: sn.Array, radii: sn.Array) -> sn.Array:
     """Evaluate the stent radius profile at arc-length positions along the stent axis.
 
     The per-vertex *radii* are interpolated with a monotone cubic (see
@@ -372,17 +388,17 @@ def _radius_at_arc_position(arc_position: jx.Array, arc_positions: jx.Array, rad
 
     Parameters
     ----------
-    arc_position : jx.Array
+    arc_position : sn.Array
         Arc-length positions to evaluate, within ``[0, arc_positions[-1]]``,
         shape ``(N,)``.
-    arc_positions : jx.Array
+    arc_positions : sn.Array
         Arc-length position of each stent axis vertex, shape ``(V,)``.
-    radii : jx.Array
+    radii : sn.Array
         Per-vertex stent radii, shape ``(V,)``.
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Stent radius at each position, shape ``(N,)``.
     """
     slopes = _radius_profile_slopes(arc_positions, radii)
@@ -393,9 +409,9 @@ def _radius_at_arc_position(arc_position: jx.Array, arc_positions: jx.Array, rad
             + segment_length * (slopes[i] * (t * (t - 1.0) ** 2) + slopes[i + 1] * (t * t * (t - 1.0))))
 
 def _variable_radius_capsule_chain_sdf(
-    p: jx.Array, stent_vertices: jx.Array, r: float | jx.Array, cap_height_fraction: float,
+    p: sn.Array, stent_vertices: sn.Array, r: float | sn.Array, cap_height_fraction: float,
     with_direction: bool,
-) -> tuple[jx.Array, jx.Array | None]:
+) -> tuple[sn.Array, sn.Array | None]:
     """Smooth-min signed distance (and outward direction) of a capsule-chain stent with a radius profile.
 
     Variable-radius counterpart of the constant-radius capsule chain
@@ -436,11 +452,11 @@ def _variable_radius_capsule_chain_sdf(
 
     Parameters
     ----------
-    p : jx.Array
+    p : sn.Array
         Query points, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
-    r : float or jx.Array
+    r : float or sn.Array
         Stent radius: per-vertex radii of shape ``(V,)``, or a scalar.
     cap_height_fraction : float
         Axial semi-axis of the two stent end caps as a fraction of the end
@@ -450,9 +466,9 @@ def _variable_radius_capsule_chain_sdf(
 
     Returns
     -------
-    dist_to_surface : jx.Array
+    dist_to_surface : sn.Array
         Signed distance to the stent surface, shape ``(N,)``.
-    direction : jx.Array or None
+    direction : sn.Array or None
         Outward direction from the stent axis, shape ``(N, 3)``, or ``None``
         when *with_direction* is false.
     """
@@ -479,7 +495,7 @@ def _variable_radius_capsule_chain_sdf(
         blended_all = arc_position_all
 
     # Vectorize the folding over all mesh points:
-    axis_dist, blended = jx.vmap(compute_min_dist_and_direction)(dist_all_squeezed, blended_all)
+    axis_dist, blended = compute_min_dist_and_direction(dist_all_squeezed, blended_all)
     arc_position = blended[:, -1]
     arc_position_on_stent = jnp.clip(arc_position, 0.0, arc_positions[-1])
     dist_to_surface = axis_dist - _radius_at_arc_position(arc_position_on_stent, arc_positions, radii)
@@ -497,11 +513,11 @@ def _variable_radius_capsule_chain_sdf(
     direction = blended[:, :3] if with_direction else None
     return dist_to_surface, direction
 
-@jx.jit
+@sn.jit
 def variable_radius_capsule_sdf(
-    p: jx.Array, stent_vertices: jx.Array, r: float | jx.Array,
+    p: sn.Array, stent_vertices: sn.Array, r: float | sn.Array,
     cap_height_fraction: float = 1.0,
-) -> jx.Array:
+) -> sn.Array:
     """Evaluate the signed distance field of a capsule-chain stent with a radius profile.
 
     Variable-radius counterpart of :func:`capsule_sdf`; see
@@ -509,11 +525,11 @@ def variable_radius_capsule_sdf(
 
     Parameters
     ----------
-    p : jx.Array
+    p : sn.Array
         Query points, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
-    r : float or jx.Array
+    r : float or sn.Array
         Stent radius: per-vertex radii of shape ``(V,)`` that define a
         radius profile along the stent axis (e.g. a flared end), or a
         scalar.
@@ -524,19 +540,19 @@ def variable_radius_capsule_sdf(
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Signed distance for each query point, shape ``(N, 1)``.
     """
     dist_to_surface, _ = _variable_radius_capsule_chain_sdf(
         p, stent_vertices, r, cap_height_fraction, with_direction=False)
     return dist_to_surface[:, None]
 
-@jx.jit
+@sn.jit
 def smin_sdf_variable_radius_capsule_contact_sculpt(
-    rv: jx.Array, stent_vertices: jx.Array,
-    r_current: float | jx.Array,
+    rv: sn.Array, stent_vertices: sn.Array,
+    r_current: float | sn.Array,
     cap_height_fraction: float = 1.0,
-) -> tuple[jx.Array, jx.Array]:
+) -> tuple[sn.Array, sn.Array]:
     """Compute smooth-min SDF distances and outward directions from a capsule-chain stent with a radius profile.
 
     Variable-radius counterpart of :func:`smin_sdf_capsule_contact_sculpt`;
@@ -544,11 +560,11 @@ def smin_sdf_variable_radius_capsule_contact_sculpt(
 
     Parameters
     ----------
-    rv : jx.Array
+    rv : sn.Array
         Query points, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
-    r_current : float or jx.Array
+    r_current : float or sn.Array
         Current stent deployment radius: per-vertex radii of shape ``(V,)``
         that define a radius profile along the stent axis (e.g. a flared
         end), or a scalar.
@@ -559,9 +575,9 @@ def smin_sdf_variable_radius_capsule_contact_sculpt(
 
     Returns
     -------
-    final_dist_to_surface : jx.Array
+    final_dist_to_surface : sn.Array
         Signed distance to stent surface, shape ``(N, 1)``.
-    final_direction : jx.Array
+    final_direction : sn.Array
         Outward direction from the stent axis, shape ``(N, 3)``.
     """
     final_dist_to_surface, final_direction = _variable_radius_capsule_chain_sdf(
@@ -569,12 +585,12 @@ def smin_sdf_variable_radius_capsule_contact_sculpt(
     final_dist_to_surface = final_dist_to_surface[:, None]
     return final_dist_to_surface, final_direction
 
-@jx.jit
+@sn.jit
 def get_scaling_kelvinlet_displacements_inner(
-    data_points: jx.Array, rotation_matrices: jx.Array,
-    centers: jx.Array, a: float, b: float, eps: float, s: float,
+    data_points: sn.Array, rotation_matrices: sn.Array,
+    centers: sn.Array, a: float, b: float, eps: float, s: float,
     surface_mesh_scale_factor: float | None,
-) -> jx.Array:
+) -> sn.Array:
     """JIT-compiled inner loop for scaling Kelvinlet displacement computation.
 
     Rotates mesh points into the center's local frame, computes sculpt
@@ -583,11 +599,11 @@ def get_scaling_kelvinlet_displacements_inner(
 
     Parameters
     ----------
-    data_points : jx.Array
+    data_points : sn.Array
         Surface mesh vertices, shape ``(N, 3)``.
-    rotation_matrices : jx.Array
+    rotation_matrices : sn.Array
         Householder matrices, shape ``(1, 3, 3)``.
-    centers : jx.Array
+    centers : sn.Array
         Kelvinlet force center, shape ``(1, 3)``.
     a, b : float
         Kelvinlet material parameters.
@@ -600,7 +616,7 @@ def get_scaling_kelvinlet_displacements_inner(
 
     Returns
     -------
-    displacement : jx.Array
+    displacement : sn.Array
         Net displacement per mesh point, shape ``(N, 3)``.
     """
     rv = data_points - centers
@@ -670,12 +686,12 @@ def find_stenosis_minimum_radius_representative(
     logger.debug(f"Estimated current radius: {current_radius}")
     return index_for_min_rz, current_radius
 
-@jx.jit
+@sn.jit
 def get_stenosis_displacements_inner(
-    data_points: jx.Array, rotation_matrices: jx.Array,
-    centers: jx.Array, s: float,
+    data_points: sn.Array, rotation_matrices: sn.Array,
+    centers: sn.Array, s: float,
     r_min: float, r_max: float,
-) -> tuple[jx.Array, jx.Array]:
+) -> tuple[sn.Array, sn.Array]:
     """JIT-compiled inner loop for stenosis (inward shrink) displacements.
 
     Rotates mesh points into the local frame, applies the truncated-sphere
@@ -683,11 +699,11 @@ def get_stenosis_displacements_inner(
 
     Parameters
     ----------
-    data_points : jx.Array
+    data_points : sn.Array
         Surface mesh vertices, shape ``(N, 3)``.
-    rotation_matrices : jx.Array
+    rotation_matrices : sn.Array
         Householder matrices, shape ``(1, 3, 3)``.
-    centers : jx.Array
+    centers : sn.Array
         Kelvinlet center, shape ``(1, 3)``.
     s : float
         Signed force scale.
@@ -698,9 +714,9 @@ def get_stenosis_displacements_inner(
 
     Returns
     -------
-    displacement : jx.Array
+    displacement : sn.Array
         Per-point displacement vectors, shape ``(N, 3)``.
-    step_size : jx.Array
+    step_size : sn.Array
         Scalar step size for radius tracking.
     """
     rv = data_points - centers
@@ -713,7 +729,7 @@ def get_stenosis_displacements_inner(
 
 def compute_aneurysm_displacements(
     data: dict, a: float, b: float, eps: float, s: float,
-    surface_mesh_scale_factor: float | None,     force_center_normal: jx.Array,
+    surface_mesh_scale_factor: float | None,     force_center_normal: sn.Array,
 ) -> np.ndarray:
     """Compute Kelvinlet-based outward surface displacements for aneurysm creation.
 
@@ -732,7 +748,7 @@ def compute_aneurysm_displacements(
         Signed force scale.
     surface_mesh_scale_factor : float | None
         Optional displacement scaling.
-    force_center_normal : jx.Array
+    force_center_normal : sn.Array
         Tangent direction at the force center, shape ``(3,)``.
 
     Returns
@@ -753,8 +769,8 @@ def compute_aneurysm_displacements(
 
 def compute_stenosis_displacements(
     data: dict, s: float,
-    force_center_normal: jx.Array, r_min: float, r_max: float,
-) -> tuple[np.ndarray, jx.Array]:
+    force_center_normal: sn.Array, r_min: float, r_max: float,
+) -> tuple[np.ndarray, sn.Array]:
     """Compute inward surface displacements for stenosis creation.
 
     Assembles query-point geometry and delegates to the JIT-compiled
@@ -766,7 +782,7 @@ def compute_stenosis_displacements(
         Simulation data dictionary.
     s : float
         Signed force scale (positive → inward).
-    force_center_normal : jx.Array
+    force_center_normal : sn.Array
         Tangent direction at the force center, shape ``(3,)``.
     r_min : float
         Inner annular radius.
@@ -777,7 +793,7 @@ def compute_stenosis_displacements(
     -------
     displacements : np.ndarray
         Per-vertex displacement vectors, shape ``(N, 3)``.
-    step_size : jx.Array
+    step_size : sn.Array
         Scalar step size for radius tracking.
     """
     force_center_point_id = data["nodes"]["force_center_point_id"]
@@ -791,18 +807,18 @@ def compute_stenosis_displacements(
     )
     return np.array(displacements), step_size
 
-@jx.jit
+@sn.jit
 def stent_bounding_box(
-    data_points: jx.Array, stent_vertices: jx.Array,
+    data_points: sn.Array, stent_vertices: sn.Array,
     target_stent_radius: float, influence_radius: float, contact_distance: float,
-) -> jx.Array:
+) -> sn.Array:
     """Compute a boolean mask selecting points inside the padded stent bounding box.
 
     Parameters
     ----------
-    data_points : jx.Array
+    data_points : sn.Array
         Mesh vertices, shape ``(N, 3)``.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
     target_stent_radius : float
         Target stent radius.
@@ -813,7 +829,7 @@ def stent_bounding_box(
 
     Returns
     -------
-    jx.Array
+    sn.Array
         Boolean mask of length *N*.
     """
     min_coords = jnp.min(stent_vertices, axis=0) - target_stent_radius - influence_radius - contact_distance - 0.01 * L()
@@ -833,7 +849,7 @@ def _sdf_contact_defaults(
         f_scale = 0.01 * L()
     return influence_radius, contact_distance, f_scale
 
-def _is_uniform_stent(current_stent_radius: float | jx.Array, cap_height_fraction: float) -> bool:
+def _is_uniform_stent(current_stent_radius: float | sn.Array, cap_height_fraction: float) -> bool:
     """Whether a stent takes the constant-radius code path: a scalar radius with spherical end caps.
 
     The one definition of the choice between the two stent code paths, used
@@ -842,7 +858,7 @@ def _is_uniform_stent(current_stent_radius: float | jx.Array, cap_height_fractio
     return np.ndim(current_stent_radius) == 0 and cap_height_fraction == 1.0
 
 def _warp_step_parameters(
-    s: float, target_stent_radius: float | jx.Array,
+    s: float, target_stent_radius: float | sn.Array,
     influence_radius: float, contact_distance: float, f_scale: float, cap_height_fraction: float,
 ) -> dict:
     """Translate the arguments of a deployment step into those of the Warp kernels.
@@ -864,9 +880,9 @@ def _warp_step_parameters(
     }
 
 def compute_sdf_contact_displacements(
-    data: dict, stent_vertices: jx.Array,
+    data: dict, stent_vertices: sn.Array,
     s: float,
-    target_stent_radius: float | jx.Array, current_stent_radius: float | jx.Array, *,
+    target_stent_radius: float | sn.Array, current_stent_radius: float | sn.Array, *,
     influence_radius: float | None = None, contact_distance: float | None = None,
     f_scale: float | None = None, cap_height_fraction: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
@@ -895,15 +911,15 @@ def compute_sdf_contact_displacements(
     ----------
     data : dict
         Simulation data dictionary with surface and centerline arrays.
-    stent_vertices : jx.Array
+    stent_vertices : sn.Array
         Stent axis vertices, shape ``(V, 3)``.
     s : float
         Signed force scale.
-    target_stent_radius : float or jx.Array
+    target_stent_radius : float or sn.Array
         Target stent radius for SDF computation (scalar, or per-vertex radii
         of shape ``(V,)``; only the maximum is used, for bounding-box
         culling).
-    current_stent_radius : float or jx.Array
+    current_stent_radius : float or sn.Array
         Current deployment radius of the stent: scalar for a uniform stent,
         or per-vertex radii of shape ``(V,)`` so the stent can follow an
         arbitrary radius profile along the centerline (e.g. a

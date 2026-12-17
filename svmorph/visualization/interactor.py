@@ -41,7 +41,7 @@ from svmorph.core.defaults import (
 from svmorph.visualization import vtk_io
 import numpy as np
 from vtk.util.numpy_support import numpy_to_vtk, get_vtk_array_type
-import jax.numpy as jnp
+from svmorph.numerics import xp as jnp
 import time
 from svmorph.logging import get_logger
 
@@ -428,14 +428,10 @@ class MeshInteractor(vtkInteractorStyleTrackballCamera):
             if length < 1e-6:
                 return vertices
             direction /= length
-            for i in range(len(vertices)):
-                point = vertices[i]
-                to_start = point - start_point
-                projection_length = jnp.dot(to_start, direction)
-                closest_point_on_line = start_point + projection_length * direction
-                displacement = closest_point_on_line - point
-                vertices = vertices.at[i].set(point + strength * displacement)
-            return vertices
+            # Every vertex moves toward its own projection on the line, so all of them at once
+            projection_lengths = jnp.sum((vertices - start_point) * direction, axis=1, keepdims=True)
+            closest_points_on_line = start_point + projection_lengths * direction
+            return vertices + strength * (closest_points_on_line - vertices)
 
         start_point = self.stent_axis_vertices[0]
         end_point = self.stent_axis_vertices[-1]
